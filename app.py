@@ -6,7 +6,8 @@
 
 用法一（快捷鍵）：在任何程式選取含裁判字號的文字，例如「最高法院110年度台上字第1號」，
   按 Ctrl+Alt+J → 自動查詢並打開全文，可再下載 PDF 或文字。
-用法二：把文字貼到「快速查字號」框框，按 Enter。
+  也可以選取整篇文章：會找出所有字號、自動一一查完，再勾選一次下載。
+用法二：把文字（或整篇文章）貼到「快速查字號」框框，按 Enter。
 用法三：展開「進階條件查詢」，用法院、日期、關鍵字等條件查。
 檔案會存到本程式旁的「裁判書下載」資料夾，同時也會由瀏覽器下載。
 """
@@ -18,6 +19,7 @@ import os
 import sys
 import threading
 import traceback
+import uuid
 import webbrowser
 import zipfile
 from dataclasses import asdict
@@ -34,6 +36,35 @@ OUTDIR = os.environ.get("FJUD_OUT", os.path.join(HERE, "裁判書下載"))
 MAX_BATCH = 50
 HOTKEY = os.environ.get("FJUD_HOTKEY", hotkey.DEFAULT_HOTKEY)
 HOTKEY_STATE = {"ok": False, "msg": ""}
+
+# 快捷鍵抓到的文字可能是一整篇文章，太長不能放在網址裡 → 先存在記憶體，網址只帶代號
+STASH: dict[str, str] = {}
+
+
+def stash(text: str) -> str:
+    key = uuid.uuid4().hex[:12]
+    STASH[key] = text[:300000]
+    while len(STASH) > 30:
+        STASH.pop(next(iter(STASH)))
+    return key
+
+
+def best_matches(cite: dict, items: list) -> tuple[list[int], bool]:
+    """找出最符合字號的那幾筆，回傳 (索引, 是否為推定)。
+    - 只有一筆結果 → 就是它
+    - 字號寫了「民事/刑事」「判決/裁定」→ 依此比對
+    - 都沒寫、而同字號只有一筆「判決」→ 推定是那筆判決（引用字號未註明時多指判決）"""
+    if len(items) == 1:
+        return [0], False
+    kind, typ = cite.get("kind") or "", cite.get("type") or ""
+    scores = [(1 if kind and kind in it.title else 0) + (1 if typ and typ in it.title else 0) for it in items]
+    if scores and max(scores) > 0:
+        return [i for i, sc in enumerate(scores) if sc == max(scores)], False
+    if not typ:
+        judg = [i for i, it in enumerate(items) if "判決" in it.title]
+        if len(judg) == 1:
+            return judg, True
+    return [], False
 
 # Playwright 的同步 API 只能在同一個執行緒用；HTTPServer 是單執行緒，剛好。
 client = FjudClient(headless=os.environ.get("FJUD_SHOW") != "1")
@@ -101,6 +132,10 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/parse":
                 cites = find_citations(data.get("text", ""))
                 return self._json({"citations": [c.to_dict() for c in cites]})
+            if self.path == "/api/stash":
+                return self._json({"text": STASH.get(data.get("t", ""), "")})
+            if self.path == "/api/resolve":
+                return self._resolve(data.get("cite") or {})
             if self.path == "/api/search":
                 return self._search(data)
             if self.path == "/api/text":
@@ -130,6 +165,16 @@ class Handler(BaseHTTPRequestHandler):
                 title=d.get("title", ""), jmain=d.get("jmain", ""))
             r = client.search(q)
         self._json(asdict(r))
+
+    def _resolve(self, c):
+        """查一個字號（批次模式用）。"""
+        if not (c.get("year") and c.get("word") and c.get("no")):
+            raise FjudError("字號不完整")
+        r = client.search(Query(court=c.get("court", ""), year=c["year"], case_word=c["word"],
+                                no=c["no"], no_end=c.get("no_end", "")))
+        d = asdict(r)
+        d["best"], d["guess"] = best_matches(c, r.items)
+        self._json(d)
 
     def _text(self, d):
         j = client.fetch(d["url"], want_pdf=False, want_text=True)
@@ -233,9 +278,11 @@ PAGE = r"""<!DOCTYPE html>
  #modal .hd b{flex:1} #modal pre{flex:1;overflow:auto;margin:0;padding:14px 18px;white-space:pre-wrap;font-family:inherit;font-size:15px;line-height:1.7}
  textarea{width:100%;padding:8px 10px;border:1px solid #bcc4ce;border-radius:5px;font-size:15px;font-family:inherit;resize:vertical}
  .quick{border:2px solid var(--c)} .quick h3{margin:0 0 8px;font-size:16px;color:var(--c)}
- .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px} .chip{border:1px solid var(--c);color:var(--c);background:#fff;border-radius:16px;padding:4px 12px;font-size:14px;cursor:pointer}
- .chip.on{background:var(--c);color:#fff} kbd{background:#eef2f6;border:1px solid #bcc4ce;border-bottom-width:2px;border-radius:4px;padding:1px 6px;font-family:inherit;font-size:13px}
- tr.best td{background:#fff8e1} tr.best td:nth-child(3) a{font-weight:bold}
+ kbd{background:#eef2f6;border:1px solid #bcc4ce;border-bottom-width:2px;border-radius:4px;padding:1px 6px;font-family:inherit;font-size:13px}
+ tr.best td{background:#fff8e1}
+ tr.grp td{background:#eef4fa;border-top:2px solid #c9d6e3;font-size:14.5px} .st{margin-left:10px;font-size:13px}
+ .st.ok{color:#2e7d32} .st.warn{color:#b26a00} .st.bad{color:#c62828} .st.skip{color:#888} .st.run{color:var(--c)}
+ tr.sub td:first-child{padding-left:14px} tr.best td:nth-child(3) a{font-weight:bold}
  details.adv>summary{cursor:pointer;color:var(--c);font-weight:bold;margin-bottom:10px}
  @media (max-width:760px){.grid{grid-template-columns:90px 1fr}.span3{grid-column:2}}
 </style></head><body>
@@ -243,12 +290,11 @@ PAGE = r"""<!DOCTYPE html>
 <main>
 <div class="card quick">
  <h3>⚡ 快速查字號</h3>
- <textarea id="cite" rows="2" placeholder="貼上或輸入含裁判字號的文字，例如：最高法院110年度台上字第1號判決（可一次貼一整段，會找出所有字號）"></textarea>
+ <textarea id="cite" rows="2" placeholder="貼上或輸入含裁判字號的文字，例如：最高法院110年度台上字第1號判決。也可以整篇文章貼進來，會自動找出並查完所有字號。"></textarea>
  <div class="bar" style="margin-top:8px">
   <button class="p" id="btnCite">🔎 找字號並查詢</button>
   <span class="hint">{{HOTKEY}}</span>
  </div>
- <div class="chips" id="chips"></div>
 </div>
 
 <details class="card adv" id="advBox"><summary>進階條件查詢（法院、類別、日期、關鍵字…）</summary>
@@ -275,6 +321,23 @@ PAGE = r"""<!DOCTYPE html>
 </details>
 
 <div id="status"></div>
+
+<div class="card" id="batchCard" style="display:none">
+ <div class="bar" style="margin-top:0">
+  <b id="bInfo"></b><span style="flex:1"></span>
+  <button id="bStop" style="display:none">⏹ 停止查詢</button>
+ </div>
+ <div class="bar">
+  <button class="g" id="bPdf">⬇ 勾選的下載 PDF</button>
+  <button class="g" id="bTxt">⬇ 勾選的下載文字</button>
+  <button class="g" id="bBoth">⬇ PDF＋文字</button>
+  <button id="bAll">全部勾選</button><button id="bNone">全部取消</button>
+ </div>
+ <div class="hint" style="margin-top:6px">黃底＝程式判斷最符合的；能確定唯一一筆時會自動勾選，其餘請自行勾選。PDF 取不到官方版時，會由全文轉製並在檔名標示「非官方PDF」。多筆下載的 zip 內附「全部文字合併.txt」。</div>
+ <div style="margin-top:10px;max-height:66vh;overflow:auto">
+ <table><thead><tr><th style="width:34px"></th><th>文章中的字號／查到的裁判</th><th style="width:88px">日期</th><th style="width:150px">案由</th><th style="width:150px">操作</th></tr></thead>
+ <tbody id="btb"></tbody></table></div>
+</div>
 
 <div class="card" id="resCard" style="display:none">
  <div class="bar" style="margin-top:0">
@@ -308,7 +371,7 @@ const F=['kw','court','year','case_word','no','no_end','date_from','date_to','ti
 function status(msg,cls){ $('#status').innerHTML = msg ? `<span class="${cls||''}">${msg}</span>` : ''; }
 function loading(msg){ status(`<span class="spin"></span>${esc(msg)}`); }
 function esc(s){ return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
-function setBusy(b){ busy=b; document.querySelectorAll('button').forEach(x=>{ if(!x.closest('#modal')) x.disabled=b; }); }
+function setBusy(b){ busy=b; document.querySelectorAll('button').forEach(x=>{ if(!x.closest('#modal') && x.id!=='bStop') x.disabled=b; }); }
 
 async function api(path, body, binary){
   const r = await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
@@ -318,7 +381,8 @@ async function api(path, body, binary){
 
 async function search(page, fromCite){
   if(busy) return;
-  if(!fromCite){ curCite=null; document.querySelectorAll('.chip').forEach(b=>b.classList.remove('on')); }
+  if(!fromCite) curCite=null;
+  $('#batchCard').style.display='none';
   const q={}; F.forEach(k=>q[k]=$('#'+k).value.trim());
   q.systems=[...document.querySelectorAll('input[name=sys]:checked')].map(x=>x.value);
   if(page){ q.list_url=state.list_url; q.page=page; }
@@ -344,15 +408,51 @@ async function lookup(text){
   $('#cite').value=text;
   let r; try{ r=await api('/api/parse',{text}); }catch(e){ status(esc(e.message),'err'); return; }
   cites=r.citations;
-  if(!cites.length){ $('#chips').innerHTML=''; status('這段文字裡找不到裁判字號。字號格式例如：110年度台上字第1號','err'); return; }
-  $('#chips').innerHTML = cites.length>1 ? cites.map((c,i)=>`<button class="chip" data-i="${i}">${esc(c.label)}</button>`).join('') : '';
-  document.querySelectorAll('.chip').forEach(b=>b.onclick=()=>runCite(+b.dataset.i));
-  runCite(0);
+  if(!cites.length){ status('這段文字裡找不到裁判字號。字號格式例如：110年度台上字第1號','err'); return; }
+  if(cites.length===1 && !cites[0].skip){ $('#batchCard').style.display='none'; runCite(0); }
+  else batch();
 }
+
+// ---------- 批次模式：一整段文章裡的所有字號 ----------
+let bItems=[], stopFlag=false;
+async function batch(){
+  if(busy) return;
+  $('#resCard').style.display='none'; $('#batchCard').style.display='block';
+  bItems=[]; stopFlag=false;
+  $('#btb').innerHTML = cites.map((c,i)=>`<tr class="grp" id="g${i}"><td></td><td colspan="4"><b>${i+1}. ${esc(c.label)}</b><span class="st" id="s${i}">待查詢</span></td></tr>`).join('');
+  const todo=cites.filter(c=>!c.skip).length;
+  setBusy(true); $('#bStop').style.display='inline-block'; $('#bStop').disabled=false;
+  let n=0, cnt={ok:0,warn:0,bad:0,skip:0,err:0};
+  for(let i=0;i<cites.length;i++){
+    const c=cites[i];
+    if(c.skip){ setSt(i,'skip',`略過：${c.skip}`); cnt.skip++; continue; }
+    if(stopFlag){ setSt(i,'skip','未查詢（已停止）'); continue; }
+    n++; $('#bInfo').textContent=`查詢中… ${n} / ${todo}`; setSt(i,'run','查詢中…');
+    try{
+      const r=await api('/api/resolve',{cite:c});
+      if(!r.total){ setSt(i,'bad','查無資料（字號可能有誤，或裁判未公開）'); cnt.bad++; continue; }
+      const best=new Set(r.best), sure=r.best.length===1;   // 只有唯一最符合的才自動勾選
+      const rows=r.items.map((it,k)=>{ const idx=bItems.push(it)-1; const hl=best.has(k), on=hl&&sure;
+        return `<tr class="sub ${hl?'best':''}"><td><input type="checkbox" class="bpick" data-b="${idx}" ${on?'checked':''}></td>
+          <td><a href="${esc(it.url)}" target="_blank" rel="noopener">${esc(it.title)}</a> <span class="hint">${esc(it.size)}</span></td>
+          <td>${esc(it.date)}</td><td>${esc(it.reason)}</td>
+          <td style="white-space:nowrap"><button class="s" onclick="viewItem(bItems[${idx}])">看全文</button></td></tr>`; }).join('');
+      $('#g'+i).insertAdjacentHTML('afterend', rows);
+      const more = r.total>r.items.length ? `（共 ${r.total} 筆，只列前 ${r.items.length} 筆）` : '';
+      if(sure && !r.guess){ setSt(i,'ok','✔ 找到'+more); cnt.ok++; }
+      else if(sure){ setSt(i,'warn',`✔ 推定為其中唯一的判決（原文未註明判決/裁定，同字號共 ${r.total} 筆，請確認）`+more); cnt.ok++; }
+      else { setSt(i,'warn',`同字號有 ${r.total} 筆${best.size?'，黃底為較符合的':''}，請勾選需要的`+more); cnt.warn++; }
+    }catch(e){ setSt(i,'bad','查詢失敗：'+e.message); cnt.err++; }
+  }
+  setBusy(false); $('#bStop').style.display='none';
+  $('#bInfo').textContent = `文章中共 ${cites.length} 個字號：找到 ${cnt.ok}、需選擇 ${cnt.warn}、查無 ${cnt.bad}`+(cnt.err?`、失敗 ${cnt.err}`:'')+(cnt.skip?`、略過 ${cnt.skip}`:'')+(stopFlag?'（已停止）':'');
+  status('');
+}
+function setSt(i,cls,msg){ const e=$('#s'+i); e.className='st '+cls; e.textContent=msg; }
+function bPicked(){ const seen=new Set(); return [...document.querySelectorAll('.bpick:checked')].map(x=>bItems[+x.dataset.b]).filter(it=>!seen.has(it.url)&&seen.add(it.url)); }
 async function runCite(i){
   if(busy) return;
   const c=cites[i]; curCite=c;
-  document.querySelectorAll('.chip').forEach(b=>b.classList.toggle('on',+b.dataset.i===i));
   // 把字號填進進階表單，用同一套查詢
   F.forEach(k=>$('#'+k).value=''); document.querySelectorAll('input[name=sys]').forEach(x=>x.checked=false);
   $('#court').value=c.court||''; $('#year').value=c.year; $('#case_word').value=c.word; $('#no').value=c.no; $('#no_end').value=c.no_end||'';
@@ -388,7 +488,7 @@ function picked(){ return [...document.querySelectorAll('.pick:checked')].map(x=
 async function download(items,pdf,txt){
   if(busy) return;
   if(!items.length){ status('請先勾選要下載的裁判。','err'); return; }
-  setBusy(true); loading(`下載中（${items.length} 筆${items.length>3?'，每筆約數秒':''}）…`);
+  setBusy(true); loading(`下載中（${items.length} 筆）…一般每筆數秒；大型判決網站產生 PDF 可能要一分鐘以上，請耐心等候`);
   try{
     const r = await api('/api/download',{urls:items.map(x=>x.url),pdf,txt},true);
     const blob = await r.blob();
@@ -403,8 +503,9 @@ async function download(items,pdf,txt){
 }
 function one(i,pdf,txt){ download([state.items[i]],!!pdf,!!txt); }
 
-async function view(i){
-  if(busy) return; const it=state.items[i]; curUrl=it.url;
+function view(i){ return viewItem(state.items[i]); }
+async function viewItem(it){
+  if(busy) return; curUrl=it.url;
   setBusy(true); loading('讀取全文…');
   try{
     const r=await api('/api/text',{url:it.url});
@@ -427,10 +528,17 @@ $('#dlBoth').onclick=()=>download(picked(),true,true);
 $('#openDir').onclick=()=>api('/api/open-folder',{}).catch(()=>{});
 document.querySelectorAll('.card input[type=text]').forEach(x=>x.addEventListener('keydown',e=>{ if(e.key==='Enter') search(); }));
 $('#btnCite').onclick=()=>lookup();
+$('#bStop').onclick=()=>{ stopFlag=true; $('#bStop').disabled=true; $('#bInfo').textContent+='（停止中，完成目前這筆後停止）'; };
+$('#bPdf').onclick=()=>download(bPicked(),true,false);
+$('#bTxt').onclick=()=>download(bPicked(),false,true);
+$('#bBoth').onclick=()=>download(bPicked(),true,true);
+$('#bAll').onclick=()=>document.querySelectorAll('.bpick').forEach(x=>x.checked=true);
+$('#bNone').onclick=()=>document.querySelectorAll('.bpick').forEach(x=>x.checked=false);
 $('#cite').addEventListener('keydown',e=>{ if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); lookup(); } });
-// 由快捷鍵開啟時，網址會帶 ?q=選取的文字
-(()=>{ const q=new URLSearchParams(location.search).get('q');
-  if(q!==null){ history.replaceState(null,'','/'); if(q.trim()) lookup(q); else status('沒有取得選取的文字：請先用滑鼠選取裁判字號，再按快捷鍵。','err'); }
+// 由快捷鍵開啟時，網址帶 ?t=代號（文字暫存在程式裡）；也接受 ?q=文字
+(async()=>{ const P=new URLSearchParams(location.search); let q=P.get('q');
+  if(P.get('t')!==null){ try{ q=(await api('/api/stash',{t:P.get('t')})).text; }catch(_){ q=''; } }
+  if(q!==null){ history.replaceState(null,'','/'); if(q.trim()) lookup(q); else status('沒有取得選取的文字：請先用滑鼠選取裁判字號（或整篇文章），再按快捷鍵。','err'); }
   else $('#cite').focus(); })();
 </script></body></html>"""
 
@@ -446,7 +554,7 @@ def main():
     url = f"http://{HOST}:{PORT}"
     if os.environ.get("FJUD_NO_HOTKEY") != "1":
         try:
-            hotkey.start(lambda text: webbrowser.open(f"{url}/?q={quote(text[:3000])}"), HOTKEY)
+            hotkey.start(lambda text: webbrowser.open(f"{url}/?t={stash(text)}"), HOTKEY)
             HOTKEY_STATE["ok"] = True
         except Exception as e:
             HOTKEY_STATE["msg"] = str(e)[:80]

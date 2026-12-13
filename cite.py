@@ -116,6 +116,7 @@ class Citation:
     no_end: str = ""
     kind: str = ""      # 民事／刑事…
     type: str = ""      # 判決／裁定…
+    skip: str = ""      # 不需查詢的原因（例如檢察署案號）
 
     @property
     def label(self) -> str:
@@ -132,7 +133,17 @@ class Citation:
         return d
 
 
-def find_citations(text: str, limit: int = 30) -> list[Citation]:
+# 檢察署的案號（偵查、執行、相驗…）不是法院裁判，查了也查不到
+_PROSECUTOR_WORDS = {"他", "相", "執", "核退", "核交", "蒞", "執聲", "執字"}
+
+
+def _skip_reason(word: str) -> str:
+    if "偵" in word or word in _PROSECUTOR_WORDS:
+        return "檢察署案號，不是法院裁判"
+    return ""
+
+
+def find_citations(text: str, limit: int = 100) -> list[Citation]:
     """找出文字中所有裁判字號（依出現順序、去除重複）。"""
     if not text:
         return []
@@ -174,14 +185,21 @@ def find_citations(text: str, limit: int = 30) -> list[Citation]:
                 continue
             c = Citation(raw=raw, court=court, court_name=COURT_NAME.get(court, "") if court else "",
                          year=str(year), word=word, no=str(n),
-                         no_end=str(ne) if ne else "", kind=kind, type=typ)
+                         no_end=str(ne) if ne else "", kind=kind, type=typ,
+                         skip=_skip_reason(word))
             key = (c.court, c.year, c.word, c.no, c.no_end)
             if key not in seen:
                 seen.add(key)
                 out.append(c)
             if len(out) >= limit:
-                return out
-    return out
+                return _merge(out)
+    return _merge(out)
+
+
+def _merge(cites: list[Citation]) -> list[Citation]:
+    """同一字號若有一處寫了法院、另一處沒寫，只保留有法院的那筆。"""
+    with_court = {(c.year, c.word, c.no, c.no_end) for c in cites if c.court}
+    return [c for c in cites if c.court or (c.year, c.word, c.no, c.no_end) not in with_court]
 
 
 if __name__ == "__main__":

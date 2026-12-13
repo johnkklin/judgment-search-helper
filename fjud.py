@@ -147,7 +147,7 @@ class Judgment:
     reason: str
     text: str               # 網頁上看到的全部文字
     pdf: bytes | None = None
-    pdf_source: str = ""    # official（官方轉存PDF）/ rendered（官方沒有時由網頁列印）
+    pdf_source: str = ""    # official（官方轉存PDF）/ text（官方取不到時，由全文文字轉製）
 
 
 def _split_date(s: str):
@@ -432,34 +432,44 @@ class FjudClient:
             raise FjudError(f"打不開裁判書內容：{url}")
         meta = self._read_meta(pg)
 
-        text = ""
-        if want_text:
-            # 用瀏覽器實際呈現的文字（保留原本的換行與排版）
-            text = pg.inner_text("#jud")
-            text = re.sub(r"[ \t ]+\n", "\n", text)
-            text = re.sub(r"\n{3,}", "\n\n", text).strip() + "\n"
-            text += f"\n（資料來源：司法院裁判書查詢 {url}）\n"
+        # 用瀏覽器實際呈現的文字（保留原本的換行與排版）
+        text = pg.inner_text("#jud")
+        text = re.sub(r"[ \t ]+\n", "\n", text)
+        text = re.sub(r"\n{3,}", "\n\n", text).strip() + "\n"
+        text += f"\n（資料來源：司法院裁判書查詢 {url}）\n"
 
         pdf, src = None, ""
         if want_pdf:
-            href = pg.get_attribute("#hlExportPDF", "href") if pg.query_selector("#hlExportPDF") else None
-            if href:
+            # 官方 PDF：網站偶爾暫時出錯，或大型判決要一分鐘以上才產生 → 最多試 3 次
+            for attempt in range(3):
+                if attempt:
+                    time.sleep(3 * attempt)
+                    pg = self._goto(url)
+                    try:
+                        pg.wait_for_selector("#jud", timeout=20000)
+                    except PWTimeout:
+                        continue
+                href = pg.get_attribute("#hlExportPDF", "href") if pg.query_selector("#hlExportPDF") else None
+                if not href:
+                    break                      # 這筆裁判官方沒有提供 PDF
                 pdf = self._download_in_page(pg, href)
-                if pdf and pdf[:4] == b"%PDF":
+                if pdf:
                     src = "official"
-                else:
-                    pdf = None
+                    break
             if pdf is None:
-                pdf, src = self._render_pdf(url), "rendered"
+                pdf, src = self._text_pdf(meta["title"], text), "text"
 
         return Judgment(url=url, title=meta["title"], date=meta["date"],
-                        reason=meta["reason"], text=text, pdf=pdf, pdf_source=src)
+                        reason=meta["reason"], text=text if want_text else "",
+                        pdf=pdf, pdf_source=src)
 
     def _download_in_page(self, pg, href: str) -> bytes | None:
-        """在網頁內用 fetch 下載（沿用瀏覽器的 cookie，避免被擋）。"""
+        """在網頁內用 fetch 下載官方 PDF（沿用瀏覽器的 cookie，避免被擋）。
+        確認拿到的真的是 PDF（網站出錯時可能回傳網頁或空白檔），否則回傳 None。"""
         self._throttle()
         js = """async (u) => {
-            const r = await fetch(u, {credentials: 'include'});
+            const ac = new AbortController(); setTimeout(() => ac.abort(), 180000);
+            const r = await fetch(u, {credentials: 'include', signal: ac.signal});
             if (!r.ok) return [r.status, ''];
             const b = new Uint8Array(await r.arrayBuffer());
             let s = '';
@@ -472,29 +482,40 @@ class FjudClient:
             return None
         if status != 200 or not b64:
             return None
-        return base64.b64decode(b64)
+        data = base64.b64decode(b64)
+        if data[:4] != b"%PDF" or len(data) < 3000:
+            return None
+        return data
 
-    def _render_pdf(self, url: str) -> bytes:
-        """官方沒有提供 PDF 時：開「友善列印」頁面，由瀏覽器印成 PDF。"""
-        m = re.search(r"[?&]id=([^&]+)", url)
-        target = f"{BASE}printData.aspx?id={m.group(1)}" if m else url
-        pg = self._goto(target)
-        try:
-            pg.wait_for_load_state("networkidle", timeout=10000)
-        except PWTimeout:
-            pass
-        if not self.headless:
-            # page.pdf 只能在無頭模式使用 → 另開一個無頭瀏覽器處理
-            b = self._pw.chromium.launch(headless=True)
+    def _text_pdf(self, title: str, text: str) -> bytes:
+        """取不到官方 PDF 時：把判決全文排版成 PDF（檔名會標示「非官方PDF」）。"""
+        import html as _html
+        doc = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+          body{{font-family:"標楷體","DFKai-SB","BiauKai","Noto Serif TC","Noto Serif CJK TC","PMingLiU","WenQuanYi Zen Hei",serif;
+               font-size:13.5pt;line-height:1.75}}
+          .note{{font-family:sans-serif;font-size:9pt;color:#777;border-bottom:1px solid #ccc;padding-bottom:4px;margin-bottom:14px}}
+          pre{{white-space:pre-wrap;font-family:inherit;margin:0}}
+        </style></head><body><div class="note">本檔由司法院裁判書查詢系統網頁文字轉製，非官方 PDF；正式引用請以官方版本為準。</div>
+        <pre>{_html.escape(text)}</pre></body></html>"""
+        opts = dict(format="A4", print_background=True,
+                    margin={"top": "18mm", "bottom": "18mm", "left": "20mm", "right": "20mm"},
+                    display_header_footer=True, header_template="<span></span>",
+                    footer_template='<div style="font-size:8pt;width:100%;text-align:center;color:#888">'
+                                    '<span class="pageNumber"></span> / <span class="totalPages"></span></div>')
+        if self.headless:
+            p2 = self._ctx.new_page()
             try:
-                p2 = b.new_page()
-                p2.set_content(pg.content(), wait_until="domcontentloaded")
-                return p2.pdf(format="A4", print_background=True,
-                              margin={"top": "15mm", "bottom": "15mm", "left": "15mm", "right": "15mm"})
+                p2.set_content(doc, wait_until="domcontentloaded")
+                return p2.pdf(**opts)
             finally:
-                b.close()
-        return pg.pdf(format="A4", print_background=True,
-                      margin={"top": "15mm", "bottom": "15mm", "left": "15mm", "right": "15mm"})
+                p2.close()
+        b = self._pw.chromium.launch(headless=True)      # page.pdf 只能在無頭模式使用
+        try:
+            p2 = b.new_page()
+            p2.set_content(doc, wait_until="domcontentloaded")
+            return p2.pdf(**opts)
+        finally:
+            b.close()
 
     # ---------- 存檔 ----------
     @staticmethod
@@ -503,7 +524,7 @@ class FjudClient:
         base = safe_filename(j.title or unquote(j.url.split("id=")[-1]))
         saved = []
         if pdf and j.pdf:
-            p = os.path.join(outdir, base + ".pdf")
+            p = os.path.join(outdir, base + ("（非官方PDF）" if j.pdf_source == "text" else "") + ".pdf")
             with open(p, "wb") as f:
                 f.write(j.pdf)
             saved.append(p)
